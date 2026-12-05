@@ -1,3 +1,5 @@
+import codecs
+
 import pytest
 
 from route_replay.route import (
@@ -100,3 +102,71 @@ def test_log_line_written_during_an_earlier_condition_is_not_missed(tmp_path):
     clock.on_sleep.append(write_line)
     run([DelayCondition(2.0), LogLineCondition(log, "READY")], clock)
     assert clock.now == pytest.approx(2.0)
+
+
+def test_log_rewritten_larger_while_an_earlier_condition_is_pending(tmp_path):
+    """The game restarts and writes a new, longer log while the window is still awaited."""
+    clock = FakeClock()
+    log = tmp_path / "game.log"
+    log.write_text("old run\n" * 5, encoding="utf-8")  # 40 bytes
+
+    def restart(now):
+        if 1.0 <= now < 1.3:
+            log.write_text("boot\nlevel loaded\n" + "x" * 100 + "\n", encoding="utf-8")
+
+    clock.on_sleep.append(restart)
+    windows = []
+    clock.on_sleep.append(lambda now: windows.append("My Game") if now >= 2.0 and not windows else None)
+    run([WindowCondition(WindowMatch("My Game")), LogLineCondition(log, "level loaded")], clock,
+        windows=windows)
+    assert clock.now == pytest.approx(2.0)
+
+
+def test_log_rewritten_from_scratch_with_more_bytes_is_read_from_the_start(tmp_path):
+    log = tmp_path / "game.log"
+    log.write_text("boot (old run)\n", encoding="utf-8")
+    watcher = LogWatcher(log, "READY")
+    log.write_text("boot (new run)\nREADY\n" + "y" * 50, encoding="utf-8")
+    assert watcher.found()
+
+
+def test_log_deleted_and_made_again(tmp_path):
+    log = tmp_path / "game.log"
+    log.write_text("READY\n", encoding="utf-8")
+    watcher = LogWatcher(log, "READY")
+    log.unlink()
+    assert not watcher.found()
+    log.write_text("READY\n", encoding="utf-8")  # same size and text, but a new file
+    assert watcher.found()
+
+
+def test_last_line_without_a_line_end_is_found(tmp_path):
+    log = tmp_path / "game.log"
+    log.write_text("start\n", encoding="utf-8")
+    watcher = LogWatcher(log, "level loaded")
+    with log.open("a", encoding="utf-8") as f:
+        f.write("level loaded")
+    assert watcher.found()
+
+
+@pytest.mark.parametrize("bom, codec", [(codecs.BOM_UTF16_LE, "utf-16-le"),
+                                        (codecs.BOM_UTF16_BE, "utf-16-be"),
+                                        (codecs.BOM_UTF8, "utf-8")])
+@pytest.mark.parametrize("exists_before", [True, False])
+def test_utf16_and_bom_logs(tmp_path, bom, codec, exists_before):
+    log = tmp_path / "game.log"
+
+    def append(data: bytes):
+        with log.open("ab") as f:
+            f.write(data)
+
+    if exists_before:
+        append(bom + "boot\n".encode(codec))
+    watcher = LogWatcher(log, "level loaded")
+    if not exists_before:
+        append(bom + "boot\n".encode(codec))
+    assert not watcher.found()
+    append("level lo".encode(codec)[:-1])  # in UTF-16: half a character
+    assert not watcher.found()
+    append("level lo".encode(codec)[-1:] + "aded\n".encode(codec))
+    assert watcher.found()
