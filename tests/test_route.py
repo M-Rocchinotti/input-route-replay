@@ -161,3 +161,90 @@ def test_missing_file(tmp_path):
 def test_booleans_are_not_numbers():
     assert any("must be a number" in p for p in problems(
         {"max_duration_s": True, "events": [{"t": 0, "key": "A", "hold_ms": 5}]}))
+
+
+# --- numbers that are not finite (json.loads reads NaN and Infinity by default) -------------
+
+W_HOLD = [{"t": 1, "key": "W", "action": "down"}, {"t": 9, "key": "W", "action": "up"}]
+
+
+@pytest.mark.parametrize("data, place", [
+    ({"max_duration_s": 10, "hold_limit_ms": float("nan"), "events": W_HOLD}, "'hold_limit_ms'"),
+    ({"max_duration_s": 10, "events": [{"t": float("nan"), "key": "W", "action": "tap"}]},
+     "events[0]: 't'"),
+    ({"max_duration_s": 10, "events": [{"t": 1, "key": "W", "hold_ms": float("nan")}]},
+     "events[0]: 'hold_ms'"),
+    ({"max_duration_s": float("inf"), "events": W_HOLD}, "'max_duration_s'"),
+    ({"max_duration_s": 10, "events": W_HOLD, "start_when": {"delay_s": float("inf")}},
+     "'delay_s'"),
+    ({"max_duration_s": 10 ** 400, "events": W_HOLD}, "'max_duration_s'"),
+])
+def test_non_finite_numbers_are_refused(data, place):
+    found = problems(data)
+    assert any(place in p and "finite" in p for p in found), found
+
+
+def test_non_finite_shot_times_are_refused():
+    found = problems({"max_duration_s": 10, "events": W_HOLD, "shots": {"at_s": [float("nan")]}})
+    assert any("'at_s'" in p for p in found)
+
+
+@pytest.mark.parametrize("constant", ["NaN", "Infinity", "-Infinity"])
+def test_route_file_with_nan_or_infinity_is_refused_with_its_line(tmp_path, constant):
+    path = tmp_path / "r.json"
+    path.write_text('{\n  "name": "NaN in a string is fine",\n  "max_duration_s": 10,\n'
+                    f'  "hold_limit_ms": {constant},\n'
+                    '  "events": [{"t": 0, "key": "W", "action": "tap"}]\n}\n', encoding="utf-8")
+    with pytest.raises(RouteError) as info:
+        load_route(path)
+    assert info.value.problems == [f"{path}: {constant} at line 4 is not allowed (use a finite number)"]
+
+
+def test_overflowing_number_in_a_file_is_refused(tmp_path):
+    path = tmp_path / "r.json"
+    path.write_text('{"max_duration_s": 1e400, "events": [{"t": 0, "key": "W"}]}', encoding="utf-8")
+    with pytest.raises(RouteError, match="max_duration_s.*finite"):
+        load_route(path)
+
+
+def test_max_duration_and_shot_limits():
+    found = problems({"max_duration_s": 1e7, "events": W_HOLD,
+                      "shots": {"every_s": 1, "step_ms": 0.001, "max_shift_s": 1e9}})
+    assert any("'max_duration_s' must be at most 86400" in p for p in found)
+    assert any("'step_ms' must be at least 10" in p for p in found)
+    assert any("'max_shift_s' must be at most 60" in p for p in found)
+
+
+# --- holds too short to become a down and a later up ----------------------------------------
+
+@pytest.mark.parametrize("hold_ms", [1e-9, 0.0001, 0.5])
+def test_tiny_tap_is_refused(hold_ms):
+    found = problems({"max_duration_s": 5, "events": [{"t": 1, "key": "W", "hold_ms": hold_ms}]})
+    assert any("'hold_ms' must be at least 1" in p for p in found)
+
+
+def test_one_ms_tap_is_fine():
+    route = parse_route({"max_duration_s": 5, "events": [{"t": 1.001, "key": "W", "hold_ms": 1}]})
+    assert route.presses[0].end > route.presses[0].start
+
+
+def test_down_and_up_closer_than_one_ms_is_refused():
+    found = problems({"max_duration_s": 5, "events": [
+        {"t": 1.0, "key": "W", "action": "down"}, {"t": 1.0000001, "key": "W", "action": "up"}]})
+    assert found[0] == "events[1]: W is held for less than 1 ms (1 s to 1 s)"
+    assert not any("not down" in p or "never comes up" in p for p in found)
+
+
+def test_down_and_up_at_the_same_time_get_their_own_message():
+    found = problems({"max_duration_s": 5, "events": [
+        {"t": 2, "key": "W", "action": "down"}, {"t": 2, "key": "W", "action": "up"}]})
+    assert found[0] == "events[1]: W goes up at the same time it goes down (2 s)"
+    assert not any("not down" in p or "never comes up" in p for p in found)
+
+
+def test_let_go_and_press_again_at_the_same_time_is_fine():
+    route = parse_route({"max_duration_s": 5, "events": [
+        {"t": 1, "key": "W", "action": "down"}, {"t": 2, "key": "W", "action": "up"},
+        {"t": 2, "key": "W", "action": "down"}, {"t": 3, "key": "W", "action": "up"}]})
+    assert sorted(route.presses, key=lambda p: p.start) == [
+        Press(KEYS["W"], 1.0, 2.0), Press(KEYS["W"], 2.0, 3.0)]

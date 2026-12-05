@@ -7,6 +7,7 @@ the file is collected and reported at once, with the place it was found ("cycles
 from __future__ import annotations
 
 import json
+import math
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -16,6 +17,8 @@ from .keys import Key, UnknownKeyError, parse_key
 
 DEFAULT_HOLD_LIMIT_MS = 2500
 DEFAULT_TAP_MS = 100
+MIN_HOLD_MS = 1  # shorter holds would round to a down and an up at the same time
+MAX_DURATION_S = 86400  # one day
 
 
 class RouteError(ValueError):
@@ -141,6 +144,10 @@ class _Checker:
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             self.fail(where, f"{name!r} must be a number, got {value!r}")
             return default if default is not _REQUIRED else None
+        if not _finite(value):
+            # NaN passes every comparison below, and an endless number never ends a loop
+            self.fail(where, f"{name!r} must be a finite number, got {value!r}")
+            return default if default is not _REQUIRED else None
         if minimum is not None and value < minimum:
             self.fail(where, f"{name!r} must be at least {minimum}, got {value}")
         if above is not None and value <= above:
@@ -169,6 +176,15 @@ class _Checker:
 
 
 _REQUIRED = object()
+
+
+def _finite(value: int | float) -> bool:
+    try:
+        return math.isfinite(value)
+    except OverflowError:  # an int too large for a float
+        return False
+
+
 _EVENT_FIELDS = {"t", "key", "action", "hold_ms"}
 
 
@@ -197,33 +213,54 @@ def _read_events(chk: _Checker, events: Any, where: str) -> list[Press]:
         if t is None or key is None:
             continue
         if action == "tap":
-            hold = chk.number(data, "hold_ms", at, default=DEFAULT_TAP_MS, above=0)
+            hold = chk.number(data, "hold_ms", at, default=DEFAULT_TAP_MS, minimum=MIN_HOLD_MS)
             if hold:
                 presses.append(Press(key, t, t + hold / 1000.0))
         else:
             edges.append((t, 0 if action == "up" else 1, key, action, at))
 
+    # Ups sort before downs at the same time, so "up at 2, down at 2" lets go and presses again.
+    edges.sort(key=lambda e: (e[0], e[1]))
+    same_time_downs: set[int] = set()  # downs already reported with their up
     down_at: dict[Key, tuple[float, str]] = {}
-    for t, _order, key, action, at in sorted(edges, key=lambda e: (e[0], e[1])):
+    for n, (t, _order, key, action, at) in enumerate(edges):
         if action == "down":
+            if n in same_time_downs:
+                continue
             if key in down_at:
                 chk.fail(at, f"{key.name} goes down at {t:g} s but is already down since "
                              f"{down_at[key][0]:g} s ({down_at[key][1]})")
             else:
                 down_at[key] = (t, at)
-        else:
-            if key not in down_at:
-                chk.fail(at, f"{key.name} goes up at {t:g} s but is not down")
+        elif key in down_at:
+            start, _ = down_at.pop(key)
+            if (t - start) * 1000.0 >= MIN_HOLD_MS - 1e-6:
+                presses.append(Press(key, start, t))
             else:
-                start, _ = down_at.pop(key)
-                if t > start:
-                    presses.append(Press(key, start, t))
-                else:
-                    chk.fail(at, f"{key.name} goes up at the same time it goes down ({t:g} s)")
+                chk.fail(at, f"{key.name} is held for less than {MIN_HOLD_MS} ms "
+                             f"({start:g} s to {t:g} s)")
+        else:
+            twin = _same_time_down(edges, n)
+            if twin is not None:
+                same_time_downs.add(twin)
+                chk.fail(at, f"{key.name} goes up at the same time it goes down ({t:g} s)")
+            else:
+                chk.fail(at, f"{key.name} goes up at {t:g} s but is not down")
     for key, (t, at) in down_at.items():
         chk.fail(at, f"{key.name} goes down at {t:g} s and never comes up "
                      "(add an 'up' event or use 'tap' with 'hold_ms')")
     return presses
+
+
+def _same_time_down(edges: list[tuple[float, int, Key, str, str]], n: int) -> int | None:
+    """Index of a down of the same key at the same time as the up at `n` (sorted after it)."""
+    t, key = edges[n][0], edges[n][2]
+    for m in range(n + 1, len(edges)):
+        if edges[m][0] != t:
+            break
+        if edges[m][2] == key and edges[m][3] == "down":
+            return m
+    return None
 
 
 def _read_window(chk: _Checker, value: Any, where: str) -> WindowMatch | None:
@@ -326,8 +363,9 @@ def _read_shots(chk: _Checker, value: Any) -> ShotPlan:
     first = chk.number(data, "first_s", where, minimum=0)
     at_s = data.get("at_s", [])
     if not isinstance(at_s, list) or any(
-            isinstance(x, bool) or not isinstance(x, (int, float)) or x < 0 for x in at_s):
-        chk.fail(where, "'at_s' must be a list of times (seconds, 0 or more)")
+            isinstance(x, bool) or not isinstance(x, (int, float)) or not _finite(x) or x < 0
+            for x in at_s):
+        chk.fail(where, "'at_s' must be a list of times (finite seconds, 0 or more)")
         at_s = []
     avoid = data.get("avoid_keys")
     avoid_names = None
@@ -342,8 +380,8 @@ def _read_shots(chk: _Checker, value: Any) -> ShotPlan:
         first_s=first,
         at_s=tuple(float(x) for x in at_s),
         clear_ms=chk.number(data, "clear_ms", where, default=500.0, minimum=0),
-        step_ms=chk.number(data, "step_ms", where, default=250.0, above=0),
-        max_shift_s=chk.number(data, "max_shift_s", where, default=5.0, minimum=0),
+        step_ms=chk.number(data, "step_ms", where, default=250.0, minimum=10),
+        max_shift_s=chk.number(data, "max_shift_s", where, default=5.0, minimum=0, maximum=60),
         avoid_keys=avoid_names,
     )
 
@@ -359,7 +397,8 @@ def parse_route(data: Any, *, base: Path = Path("."), source: Path | None = None
     if not isinstance(data, dict):
         raise RouteError([f"a route must be a JSON object, got {type(data).__name__}"])
     data = chk.obj(data, "", _TOP_FIELDS)
-    max_duration = chk.number(data, "max_duration_s", "", default=_REQUIRED, above=0)
+    max_duration = chk.number(data, "max_duration_s", "", default=_REQUIRED, above=0,
+                              maximum=MAX_DURATION_S)
     hold_limit = chk.number(data, "hold_limit_ms", "", default=float(DEFAULT_HOLD_LIMIT_MS),
                             minimum=200, maximum=60000)
     route_name = data.get("name", name)
@@ -404,8 +443,33 @@ def load_route(path: str | Path) -> Route:
     except OSError as exc:
         raise RouteError([f"cannot read {path}: {exc.strerror or exc}"]) from None
     try:
-        data = json.loads(text)
+        data = json.loads(text, parse_constant=_refuse_constant)
     except json.JSONDecodeError as exc:
         raise RouteError([f"{path}: not valid JSON: {exc.msg} at line {exc.lineno}, "
                           f"column {exc.colno}"]) from None
+    except _NonFiniteError as exc:
+        raise RouteError([f"{path}: {exc.name} at line {_line_of_constant(text, exc.name)} is not "
+                          "allowed (use a finite number)"]) from None
     return parse_route(data, base=path.resolve().parent, source=path, name=path.stem)
+
+
+class _NonFiniteError(ValueError):
+    def __init__(self, name: str):
+        super().__init__(name)
+        self.name = name
+
+
+def _refuse_constant(name: str) -> float:
+    """json.loads reads NaN, Infinity and -Infinity by default; a route must not contain them."""
+    raise _NonFiniteError(name)
+
+
+# A JSON string (skipped) or one of the constants json.loads accepts outside standard JSON.
+_CONSTANT_RE = re.compile(r'"(?:\\.|[^"\\])*"|(-?Infinity|NaN)')
+
+
+def _line_of_constant(text: str, name: str) -> int:
+    for match in _CONSTANT_RE.finditer(text):
+        if match.group(1) == name:
+            return text.count("\n", 0, match.start()) + 1
+    return 0

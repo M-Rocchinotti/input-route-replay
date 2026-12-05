@@ -6,7 +6,8 @@ Rules:
   like keyboard auto-repeat. The replayer's watchdog lets go of any key whose last down or
   refresh is older than the hold limit, so a stalled replayer never leaves a key held down.
 - Screenshot marks are moved later (in small steps) until no key goes down or up close to them,
-  so the picture is not taken in the middle of a key change and does not delay one.
+  so the picture is not taken at the moment of a key change and does not delay one. (A key may
+  still be held while the picture is taken.)
 """
 
 from __future__ import annotations
@@ -18,6 +19,8 @@ from .keys import Key
 from .route import Press, Route, ShotPlan
 
 MAX_ACTIONS = 1_000_000
+MAX_SHOTS = 10_000
+_TICK = 1e-6  # times are rounded to this
 _EPS = 1e-9
 
 
@@ -105,12 +108,16 @@ def build_actions(presses: list[Press], hold_limit_s: float) -> list[Action]:
     refresh = hold_limit_s / 2.0
     actions: list[Action] = []
     for p in presses:
-        actions.append(Action(round(p.start, 6), p.key, "down"))
+        start = round(p.start, 6)
+        # The up must come strictly after the down: at the same time it would sort first and
+        # leave the key held until the watchdog lets go.
+        end = max(round(p.end, 6), round(start + _TICK, 6))
+        actions.append(Action(start, p.key, "down"))
         k = 1
         while p.start + k * refresh < p.end - _EPS:
             actions.append(Action(round(p.start + k * refresh, 6), p.key, "refresh"))
             k += 1
-        actions.append(Action(round(p.end, 6), p.key, "up"))
+        actions.append(Action(end, p.key, "up"))
     if len(actions) > MAX_ACTIONS:
         raise TimelineError(f"the route expands to more than {MAX_ACTIONS} key actions")
     actions.sort(key=lambda a: (a.t, _ORDER[a.kind], a.key.name))
@@ -126,6 +133,11 @@ def plan_shots(plan: ShotPlan, actions: list[Action], duration: float) -> list[S
         while t + k * plan.every_s < duration - _EPS:
             planned.add(round(t + k * plan.every_s, 6))
             k += 1
+            if len(planned) > MAX_SHOTS:
+                break
+    if len(planned) > MAX_SHOTS:
+        raise TimelineError(f"the route plans more than {MAX_SHOTS} screenshots "
+                            "(raise shots.every_s)")
     edges = sorted(a.t for a in actions if a.kind != "refresh"
                    and (plan.avoid_keys is None or a.key.name in plan.avoid_keys))
     clear = plan.clear_ms / 1000.0

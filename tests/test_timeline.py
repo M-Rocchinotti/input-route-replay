@@ -1,8 +1,10 @@
+import time
+
 import pytest
 
 from route_replay import timeline as tl
 from route_replay.keys import KEYS
-from route_replay.route import Press, parse_route
+from route_replay.route import Press, ShotPlan, parse_route
 from route_replay.timeline import (
     build_actions,
     build_timeline,
@@ -93,3 +95,16 @@ def test_huge_route_is_refused(monkeypatch):
         {"t": 0, "key": "A", "hold_ms": 100}]}])
     with pytest.raises(tl.TimelineError):
         build_timeline(r)
+
+
+
+def test_too_many_shots_is_an_error_not_a_hang():
+    start = time.monotonic()
+    with pytest.raises(tl.TimelineError, match=str(tl.MAX_SHOTS)):
+        tl.plan_shots(ShotPlan(every_s=0.01), [], duration=86400)
+    assert time.monotonic() - start < 2.0
+
+
+def test_up_always_comes_after_its_down():
+    actions = build_actions([Press(KEYS["W"], 1.0, 1.0000001)], 2.5)
+    assert [(a.kind, a.t) for a in actions] == [("down", 1.0), ("up", 1.000001)]
