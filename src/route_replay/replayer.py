@@ -1,8 +1,11 @@
 """Playing a timeline into a window, with the safety rules.
 
-- Input is sent only while the target window is in front. When it is not, every held key is
-  let go and the route clock stops; when the window is back, held keys are pressed again and
-  the route goes on where it stopped.
+- Key-downs are sent only while the target window is in front: the foreground is checked on
+  every pass and again right before each key-down. When the window is not in front, every held
+  key is let go and the route clock stops; when it is back, held keys are pressed again and the
+  route goes on where it stopped. (Windows sends input to whatever window is in front at the
+  moment of the call, so a switch within the few microseconds between the check and the call
+  cannot be ruled out.)
 - A watchdog thread lets go of any key whose last down or refresh is older than the hold limit,
   so a replayer that stalls never leaves a key held down.
 - When the run ends for any reason (done, error, Ctrl+C), every key of the route is let go.
@@ -83,6 +86,7 @@ class Replayer:
         self._held: dict[Key, float] = {}  # key -> deadline (clock time)
         self._lock = threading.Lock()
         self._stop = threading.Event()
+        self._csv_started = False  # the first shot of a run starts a new CSV file
 
     # --- key state -------------------------------------------------------------------------
 
@@ -190,8 +194,9 @@ class Replayer:
     def _append_csv(self, mark: ShotMark, route_t: float, path: Path, width: int, height: int,
                     title: str) -> None:
         csv_path = self.shots_dir / f"{self.tag}-shots.csv"
-        new = not csv_path.exists()
-        with csv_path.open("a", newline="", encoding="utf-8") as f:
+        new = not self._csv_started
+        self._csv_started = True
+        with csv_path.open("w" if new else "a", newline="", encoding="utf-8") as f:
             writer = csv.writer(f)
             if new:
                 writer.writerow(["index", "planned_s", "route_s", "time", "file", "width",
@@ -229,6 +234,8 @@ class Replayer:
                     break
                 while ai < len(actions) and actions[ai].t <= route_t:
                     action = actions[ai]
+                    if action.kind != "up" and not self.backend.foreground():
+                        break  # the window lost the focus: the next pass pauses
                     ai += 1
                     if action.kind == "up":
                         self._release(action.key)

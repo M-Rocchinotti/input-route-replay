@@ -198,3 +198,44 @@ def test_a_failed_shot_does_not_stop_the_run(tmp_path):
     assert result.ended == "finished"
     assert result.shots[0].error == "no picture"
     assert any("FAILED" in line for line in logs)
+
+
+class FocusFlipBackend(FakeBackend):
+    """In front for the check at the top of the loop, gone for the check right before the down."""
+
+    def __init__(self, clock, answers):
+        super().__init__(clock)
+        self.answers = list(answers)  # foreground() answers in order, then True
+        self.last_answer = True
+
+    def foreground(self):
+        self.last_answer = self.answers.pop(0) if self.answers else True
+        return self.last_answer
+
+    def key(self, key, down):
+        assert not down or self.last_answer, "a key went down right after foreground() said no"
+        self.sent.append((round(self.clock(), 3), key.name, down))
+
+
+def test_focus_lost_right_before_a_key_down_sends_nothing():
+    clock = FakeClock()
+    # pass 1 (t=0): top check yes, down check no -> nothing sent; pass 2: top check no -> pause
+    backend = FocusFlipBackend(clock, [True, False, False, False])
+    r, logs = replayer(make_timeline([Press(W, 0.0, 1.0)], 2.0), backend, clock)
+    result = r.run()
+    assert result.ended == "finished" and result.pauses == 1
+    w = [(t, down) for t, name, down in backend.sent if name == "W"]
+    assert w[0][1] is True and w[0][0] > 0.0  # pressed only after the pause
+    assert any("paused" in line for line in logs)
+
+
+def test_a_second_run_with_the_same_tag_starts_a_new_csv(tmp_path):
+    for title in ("first", "second"):
+        clock = FakeClock()
+        backend = FakeBackend(clock)
+        backend.title = lambda title=title: title
+        tl = make_timeline([Press(W, 0, 1)], 3.0, shots=[ShotMark(1, 1.0, 1.0), ShotMark(2, 2.0, 2.0)])
+        r, _ = replayer(tl, backend, clock, shots_dir=tmp_path, tag="base")
+        r.run()
+    rows = list(csv.DictReader((tmp_path / "base-shots.csv").open(encoding="utf-8")))
+    assert [(row["index"], row["window_title"]) for row in rows] == [("1", "second"), ("2", "second")]
