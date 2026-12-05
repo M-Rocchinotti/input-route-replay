@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "input-route-replay"
+version = "0.1.0"
+description = "Replays a timed keyboard route into a Windows game window and takes timed screenshots, for repeatable benchmark runs."
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "M-Rocchinotti" }]
+requires-python = ">=3.10"
+dependencies = ["Pillow>=9.0"]
+keywords = ["benchmark", "input", "replay", "sendinput", "screenshot", "windows"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: Microsoft :: Windows",
+    "Topic :: Software Development :: Testing",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=7"]
+
+[project.scripts]
+route-replay = "route_replay.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
