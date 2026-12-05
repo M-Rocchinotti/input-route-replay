@@ -9,6 +9,7 @@ import ctypes
 import os
 import sys
 from ctypes import wintypes
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -22,6 +23,8 @@ KEYEVENTF_EXTENDEDKEY = 0x0001
 KEYEVENTF_KEYUP = 0x0002
 KEYEVENTF_SCANCODE = 0x0008
 GA_ROOT = 2
+# Console control events that end the process as soon as the handlers return.
+CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT = 2, 5, 6
 # Console hosts often show the command line (and so the target title) in their own title.
 _SKIP_CLASSES = {"ConsoleWindowClass", "CASCADIA_HOSTING_WINDOW_CLASS", "PseudoConsoleWindow"}
 
@@ -140,11 +143,12 @@ class WinApi:
         self.user32.EnumWindows(self._enum_proc(visit), 0)
         return found
 
+    def find_all(self, match: WindowMatch) -> list[Window]:
+        return [w for w in self.windows() if match.matches(w.title)]
+
     def find(self, match: WindowMatch) -> Window | None:
-        for w in self.windows():
-            if match.matches(w.title):
-                return w
-        return None
+        found = self.find_all(match)
+        return found[0] if found else None
 
     def is_window(self, hwnd: int) -> bool:
         return bool(self.user32.IsWindow(hwnd))
@@ -171,6 +175,41 @@ class WinApi:
             raise WinApiError(f"SendInput failed for {key.name} (error {err}); input to a window of "
                                 "a program running as administrator needs this tool to run as "
                                 "administrator too")
+
+
+def console_close_handler(on_close: Callable[[], None]) -> Callable[[int], bool]:
+    """The handler body: run `on_close` for close, logoff and shutdown events.
+
+    It returns False so the other handlers (Python's Ctrl+C and Ctrl+Break) still run.
+    """
+
+    def handle(event: int) -> bool:
+        if event in (CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT):
+            try:
+                on_close()
+            except Exception:
+                pass  # the process is about to end; nothing else can be done
+        return False
+
+    return handle
+
+
+def install_console_close_handler(on_close: Callable[[], None]) -> object | None:
+    """Call `on_close` when the console window is closed (or on logoff or shutdown).
+
+    Windows ends the process as soon as the console handlers return, before Python's own
+    clean-up (finally, atexit) can run, so the keys are let go inside the handler itself.
+    Keep the returned object alive for as long as the handler is needed.
+    """
+    if not IS_WINDOWS:
+        return None
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    routine = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)(console_close_handler(on_close))
+    kernel32.SetConsoleCtrlHandler.argtypes = [ctypes.c_void_p, wintypes.BOOL]
+    kernel32.SetConsoleCtrlHandler.restype = wintypes.BOOL
+    if not kernel32.SetConsoleCtrlHandler(ctypes.cast(routine, ctypes.c_void_p), True):
+        return None
+    return routine
 
 
 class WindowBackend:

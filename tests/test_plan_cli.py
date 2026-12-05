@@ -116,3 +116,60 @@ def test_cli_keys(capsys):
 def test_examples_are_valid():
     for path in EXAMPLES.glob("*.json"):
         assert main(["plan", str(path), "--until", "0"]) == 0
+
+
+class FakeApi:
+    def __init__(self, titles):
+        self.titles = titles
+
+    def find_all(self, match):
+        from route_replay.winapi import Window
+
+        return [Window(i, t) for i, t in enumerate(self.titles) if match.matches(t)]
+
+
+def test_target_window_must_be_unique(capsys):
+    from route_replay.cli import _find_target
+    from route_replay.route import WindowMatch
+
+    api = FakeApi(["My Game", "My Game - Steam", "My Game - File Explorer", "Editor"])
+    assert _find_target(api, WindowMatch("My Game")) is None
+    err = capsys.readouterr().err
+    assert "3 windows whose title contains" in err and '"My Game - Steam"' in err
+    assert _find_target(api, WindowMatch("My Game", "exact")).title == "My Game"
+    assert _find_target(api, WindowMatch("Nothing")) is None
+    assert "no window whose" in capsys.readouterr().err
+
+
+def test_run_refuses_to_mix_with_an_earlier_run_of_the_same_tag(tmp_path, capsys, monkeypatch):
+    import route_replay.winapi as winapi
+
+    class ReachedWindows(Exception):
+        pass
+
+    def fake_api():
+        raise ReachedWindows
+
+    monkeypatch.setattr(winapi, "IS_WINDOWS", True)
+    monkeypatch.setattr(winapi, "make_dpi_aware", lambda: None)
+    monkeypatch.setattr(winapi, "WinApi", fake_api)
+    (tmp_path / "base-01.png").write_bytes(b"")
+    (tmp_path / "base-b-01.png").write_bytes(b"")  # another tag that starts the same: no problem
+    args = ["run", str(EXAMPLES / "menu-taps.json"), "--shots-dir", str(tmp_path), "--tag"]
+    assert main(args + ["base"]) == 2
+    assert "already has 1 files of tag 'base'" in capsys.readouterr().err
+    with pytest.raises(ReachedWindows):  # no earlier files: the run goes on to Windows
+        main(args + ["other"])
+    with pytest.raises(ReachedWindows):
+        main(args + ["base", "--overwrite"])
+
+
+def test_ctrl_c_while_waiting_gives_exit_130(monkeypatch, capsys):
+    import route_replay.cli as cli
+
+    def interrupted(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "load_route", interrupted)
+    assert main(["plan", str(EXAMPLES / "menu-taps.json")]) == 130
+    assert "interrupted" in capsys.readouterr().err

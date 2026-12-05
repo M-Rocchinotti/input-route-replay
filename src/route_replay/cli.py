@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import atexit
+import glob
 import json
+import re
 import signal
 import sys
 from dataclasses import replace
@@ -22,6 +24,30 @@ EXIT_OK, EXIT_FAILED, EXIT_USAGE, EXIT_START_TIMEOUT, EXIT_INTERRUPTED = 0, 1, 2
 
 def _err(message: str) -> None:
     print(f"route-replay: {message}", file=sys.stderr)
+
+
+def _find_target(api, match: WindowMatch):
+    """The one window that matches, or None after printing why (none, or several)."""
+    found = api.find_all(match)
+    if len(found) == 1:
+        return found[0]
+    if not found:
+        _err(f"no window whose {match.describe()} (see 'route-replay windows')")
+    else:
+        _err(f"{len(found)} windows whose {match.describe()}; make the match narrower "
+             "(a longer title part, or 'exact' or 'regex' in the route):")
+        for w in found:
+            print(f'  "{w.title}"', file=sys.stderr)
+    return None
+
+
+def _earlier_shots(shots_dir: Path, tag: str) -> list[Path]:
+    """Files of an earlier run with the same tag (they would be overwritten or mixed)."""
+    if not shots_dir.is_dir():
+        return []
+    picture = re.compile(rf"{re.escape(tag)}-\d+\.png")
+    return sorted(p for p in shots_dir.glob(f"{glob.escape(tag)}-*")
+                  if p.name == f"{tag}-shots.csv" or picture.fullmatch(p.name))
 
 
 def _load(path: str, window: str | None) -> tuple[Route, Timeline]:
@@ -62,11 +88,20 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     from .replayer import Replayer
     from .waiters import StartTimeout, wait_for_start
-    from .winapi import IS_WINDOWS, WinApi, WindowBackend, make_dpi_aware
+    from .winapi import IS_WINDOWS, WinApi, WindowBackend, install_console_close_handler, make_dpi_aware
 
     if not IS_WINDOWS:
         _err("'run' needs Windows ('plan' and 'run --dry-run' work everywhere)")
         return EXIT_USAGE
+    tag = args.tag or datetime.now().strftime("%Y%m%d-%H%M%S")
+    shots_dir = Path(args.shots_dir) if timeline.shots else None
+    if shots_dir is not None and not args.overwrite:
+        earlier = _earlier_shots(shots_dir, tag)
+        if earlier:
+            _err(f"{shots_dir} already has {len(earlier)} files of tag '{tag}' "
+                 f"({earlier[0].name}, ...); use another --tag or --overwrite")
+            return EXIT_USAGE
+
     make_dpi_aware()
     api = WinApi()
     if not args.no_wait and route.start_when:
@@ -75,17 +110,15 @@ def cmd_run(args: argparse.Namespace) -> int:
         except StartTimeout as exc:
             _err(str(exc))
             return EXIT_START_TIMEOUT
-    window = api.find(route.window)
+    window = _find_target(api, route.window)
     if window is None:
-        _err(f"no window whose {route.window.describe()} (see 'route-replay windows')")
         return EXIT_FAILED
 
-    tag = args.tag or datetime.now().strftime("%Y%m%d-%H%M%S")
-    shots_dir = Path(args.shots_dir) if timeline.shots else None
     replayer = Replayer(timeline, WindowBackend(api, window), shots_dir=shots_dir, tag=tag,
                         max_pause_s=route.max_pause_s, verbose=args.verbose)
     atexit.register(replayer.all_up)
-    if hasattr(signal, "SIGBREAK"):  # Ctrl+Break and closing the console window
+    close_handler = install_console_close_handler(replayer.all_up)  # noqa: F841 (kept alive)
+    if hasattr(signal, "SIGBREAK"):  # Ctrl+Break
         signal.signal(signal.SIGBREAK, signal.default_int_handler)
     print(f'target: "{window.title}"  route: {route.name}  {timeline.duration:g} s, '
           f"{len(timeline.shots)} shots -> {shots_dir or '(none)'}  tag: {tag}")
@@ -136,9 +169,8 @@ def cmd_record(args: argparse.Namespace) -> int:
         return EXIT_USAGE
     api = WinApi()
     match = WindowMatch(args.window)
-    window = api.find(match)
+    window = _find_target(api, match)
     if window is None:
-        _err(f"no window whose {match.describe()} (see 'route-replay windows')")
         return EXIT_FAILED
     print(f'recording keys pressed while "{window.title}" is in front')
     events, stop_t = record_keys(api, window.hwnd, stop_key=stop_key, max_s=args.max_s)
@@ -174,6 +206,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dry-run", action="store_true", help="print the plan and send nothing")
     p.add_argument("--shots-dir", default="shots", help="folder for screenshots (default: shots)")
     p.add_argument("--tag", help="file name start for screenshots (default: date and time)")
+    p.add_argument("--overwrite", action="store_true",
+                   help="replace the screenshots and CSV of an earlier run with the same tag")
     p.add_argument("--no-wait", action="store_true", help="skip the route's start_when conditions")
     p.add_argument("--verbose", action="store_true", help="log every key down and up")
     p.set_defaults(func=cmd_run)
@@ -207,6 +241,9 @@ def main(argv: list[str] | None = None) -> int:
     except TimelineError as exc:
         _err(str(exc))
         return EXIT_USAGE
+    except KeyboardInterrupt:  # for example while waiting for the start conditions
+        _err("interrupted")
+        return EXIT_INTERRUPTED
 
 
 if __name__ == "__main__":

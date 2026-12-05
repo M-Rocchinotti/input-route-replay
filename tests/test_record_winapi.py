@@ -59,3 +59,20 @@ def test_window_list_reads_titles_without_sending_input():
     windows = api.windows()
     assert all(w.title for w in windows)
     assert api.find(WindowMatch("\0no such window\0", "exact")) is None
+
+
+def test_console_close_handler_lets_go_on_close_logoff_and_shutdown_only():
+    calls = []
+    handle = winapi.console_close_handler(lambda: calls.append(1))
+    assert handle(0) is False and handle(1) is False  # Ctrl+C, Ctrl+Break: Python handles them
+    assert calls == []
+    for event in (winapi.CTRL_CLOSE_EVENT, winapi.CTRL_LOGOFF_EVENT, winapi.CTRL_SHUTDOWN_EVENT):
+        assert handle(event) is False
+    assert calls == [1, 1, 1]
+
+
+def test_console_close_handler_survives_a_failing_callback():
+    def boom():
+        raise OSError("no input")
+
+    assert winapi.console_close_handler(boom)(winapi.CTRL_CLOSE_EVENT) is False
