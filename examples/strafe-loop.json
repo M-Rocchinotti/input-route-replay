@@ -1,0 +1,29 @@
+{
+  "name": "strafe-loop",
+  "description": "A 16 s cycle: forward with a left curve, a pause, back with a right curve, then a small camera step. Works on foot and in a vehicle; the camera step makes every round see a slightly different view.",
+  "window": "My Game",
+  "start_when": [
+    { "window": "My Game" },
+    { "log_line": { "path": "game.log", "contains": "level loaded" } },
+    { "delay_s": 5 }
+  ],
+  "start_timeout_s": 600,
+  "max_duration_s": 300,
+  "hold_limit_ms": 2500,
+  "cycles": [
+    {
+      "name": "drive or walk",
+      "period_s": 16,
+      "events": [
+        { "t": 0.5, "key": "W", "hold_ms": 7500 },
+        { "t": 3.0, "key": "A", "hold_ms": 2000 },
+        { "t": 9.0, "key": "S", "hold_ms": 6000 },
+        { "t": 11.0, "key": "D", "hold_ms": 2000 },
+        { "t": 15.1, "key": "J", "hold_ms": 120 },
+        { "t": 15.4, "key": "J", "hold_ms": 120 },
+        { "t": 15.7, "key": "J", "hold_ms": 120 }
+      ]
+    }
+  ],
+  "shots": { "every_s": 30, "clear_ms": 500, "step_ms": 500, "avoid_keys": ["J"] }
+}

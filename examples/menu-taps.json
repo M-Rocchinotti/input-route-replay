@@ -1,0 +1,15 @@
+{
+  "name": "menu-taps",
+  "description": "Explicit events: confirm two menu screens, walk forward for 4 s with a jump, then stand still for the screenshot.",
+  "window": { "title": "My Game", "match": "contains" },
+  "start_when": { "delay_s": 3 },
+  "max_duration_s": 12,
+  "events": [
+    { "t": 0.0, "key": "ENTER", "action": "tap", "hold_ms": 150 },
+    { "t": 1.5, "key": "ENTER", "action": "tap", "hold_ms": 150 },
+    { "t": 3.0, "key": "W", "action": "down" },
+    { "t": 4.5, "key": "SPACE", "action": "tap" },
+    { "t": 7.0, "key": "W", "action": "up" }
+  ],
+  "shots": { "at_s": [7.0, 10.0] }
+}
